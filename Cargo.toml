@@ -7,13 +7,21 @@ edition = "2021"
 name = "todo"
 path = "todo.rs"
 
+[[bin]]
+name = "auth"
+path = "auth.rs"
+
 [dependencies]
 axum = "=0.7.9"
 base64 = "=0.22.1"
 chrono = { version = "=0.4.38", features = ["serde"] }
+jsonwebtoken = "=9.3.1"
+reqwest = { version = "=0.12.9", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "=1.0.217", features = ["derive"] }
 serde_json = "=1.0.138"
+sha2 = "=0.10.9"
 tokio = { version = "=1.43.0", features = ["macros", "rt-multi-thread", "signal"] }
 utoipa = { version = "=4.2.3", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "=7.1.0", default-features = false, features = ["axum"] }
+url = "=2.5.2"
 uuid = { version = "=1.12.1", features = ["v4", "serde"] }

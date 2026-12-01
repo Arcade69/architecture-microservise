@@ -1,12 +1,17 @@
+mod common;
+
 use axum::{
-    extract::{Json, Path, Query, State},
-    http::{header, StatusCode},
+    extract::{Json, Path, Query, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
+    Extension,
     routing::get,
     Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
+use common::{Claims, JwtConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -25,6 +30,7 @@ const MAX_LIMIT: usize = 100;
 #[derive(Clone)]
 struct AppState {
     inner: Arc<RwLock<Store>>,
+    jwt: JwtConfig,
 }
 
 #[derive(Default)]
@@ -38,6 +44,7 @@ struct Store {
 #[serde(rename_all = "camelCase")]
 struct Task {
     id: Uuid,
+    owner_id: String,
     title: String,
     description: Option<String>,
     completed: bool,
@@ -108,6 +115,7 @@ struct TaskPage {
     next_cursor: Option<String>,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     error_type: &'static str,
@@ -147,6 +155,26 @@ impl ApiError {
         }
     }
 
+    fn unauthorized(detail: &'static str) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error_type: "unauthorized",
+            title: "Unauthorized",
+            detail: detail.to_owned(),
+            errors: None,
+        }
+    }
+
+    fn forbidden() -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            error_type: "forbidden",
+            title: "Forbidden",
+            detail: "You are not allowed to access this task.".to_owned(),
+            errors: None,
+        }
+    }
+
     fn not_found(id: Uuid) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
@@ -169,13 +197,50 @@ impl IntoResponse for ApiError {
         if let Some(errors) = self.errors {
             body["errors"] = errors;
         }
-        (
+        let mut response = (
             self.status,
             [(header::CONTENT_TYPE, "application/problem+json")],
             Json(body),
         )
-            .into_response()
+            .into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                "Bearer".parse().expect("constant header value"),
+            );
+        }
+        response
     }
+}
+
+async fn require_jwt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::unauthorized("A Bearer token is required."))?;
+    let token = authorization
+        .strip_prefix("Bearer ")
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            ApiError::unauthorized(
+                "The Authorization header must contain a Bearer token.",
+            )
+        })?;
+    let claims = state
+        .jwt
+        .verify(token)
+        .map_err(|_| ApiError::unauthorized("The Bearer token is invalid or expired."))?;
+    request.extensions_mut().insert(claims);
+    Ok(next.run(request).await)
+}
+
+fn can_access(task: &Task, claims: &Claims) -> bool {
+    task.owner_id == claims.sub || claims.has_role("admin")
 }
 
 fn validate_title(title: &str) -> Result<String, ApiError> {
@@ -228,6 +293,7 @@ async fn health() -> Json<Value> {
 
 async fn list_tasks(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<TaskPage>, ApiError> {
     if !(1..=MAX_LIMIT).contains(&query.limit) {
@@ -245,7 +311,8 @@ async fn list_tasks(
         .tasks
         .values()
         .filter(|task| {
-            store.positions[&task.id] > after
+            can_access(task, &claims)
+                && store.positions[&task.id] > after
                 && query
                     .completed
                     .map_or(true, |completed| task.completed == completed)
@@ -272,6 +339,7 @@ async fn list_tasks(
 
 async fn create_task(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Json(input): Json<TaskInput>,
 ) -> Result<(StatusCode, Json<Task>), ApiError> {
     let title = validate_title(&input.title)?;
@@ -279,6 +347,7 @@ async fn create_task(
     let now = Utc::now();
     let task = Task {
         id: Uuid::new_v4(),
+        owner_id: claims.sub,
         title,
         description,
         completed: input.completed,
@@ -297,19 +366,24 @@ async fn create_task(
 
 async fn get_task(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(task_id): Path<Uuid>,
 ) -> Result<Json<Task>, ApiError> {
     let store = state.inner.read().await;
-    store
+    let task = store
         .tasks
         .get(&task_id)
         .cloned()
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(task_id))
+        .ok_or_else(|| ApiError::not_found(task_id))?;
+    if !can_access(&task, &claims) {
+        return Err(ApiError::forbidden());
+    }
+    Ok(Json(task))
 }
 
 async fn replace_task(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(task_id): Path<Uuid>,
     Json(input): Json<TaskInput>,
 ) -> Result<Json<Task>, ApiError> {
@@ -320,8 +394,12 @@ async fn replace_task(
         .tasks
         .get(&task_id)
         .ok_or_else(|| ApiError::not_found(task_id))?;
+    if !can_access(existing, &claims) {
+        return Err(ApiError::forbidden());
+    }
     let task = Task {
         id: task_id,
+        owner_id: existing.owner_id.clone(),
         title,
         description,
         completed: input.completed,
@@ -334,6 +412,7 @@ async fn replace_task(
 
 async fn patch_task(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(task_id): Path<Uuid>,
     Json(input): Json<TaskPatch>,
 ) -> Result<Json<Task>, ApiError> {
@@ -360,6 +439,9 @@ async fn patch_task(
         .tasks
         .get_mut(&task_id)
         .ok_or_else(|| ApiError::not_found(task_id))?;
+    if !can_access(existing, &claims) {
+        return Err(ApiError::forbidden());
+    }
     if let Some(title) = title {
         existing.title = title;
     }
@@ -375,12 +457,18 @@ async fn patch_task(
 
 async fn delete_task(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(task_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let mut store = state.inner.write().await;
-    if store.tasks.remove(&task_id).is_none() {
-        return Err(ApiError::not_found(task_id));
+    let task = store
+        .tasks
+        .get(&task_id)
+        .ok_or_else(|| ApiError::not_found(task_id))?;
+    if !can_access(task, &claims) {
+        return Err(ApiError::forbidden());
     }
+    store.tasks.remove(&task_id);
     store.positions.remove(&task_id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -397,6 +485,7 @@ fn openapi_document() -> Value {
             "/health": {
                 "get": {
                     "summary": "Check service health",
+                    "security": [],
                     "responses": {"200": {"description": "Service is healthy"}}
                 }
             },
@@ -408,19 +497,31 @@ fn openapi_document() -> Value {
                         {"name": "after", "in": "query", "schema": {"type": "string"}},
                         {"name": "completed", "in": "query", "schema": {"type": "boolean"}}
                     ],
-                    "responses": {"200": {"description": "A page of tasks"}}
+                    "responses": {
+                        "200": {"description": "A page of tasks"},
+                        "401": {"description": "Missing or invalid JWT"}
+                    }
                 },
                 "post": {
                     "summary": "Create a task",
                     "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TaskInput"}}}},
-                    "responses": {"201": {"description": "Task created"}, "422": {"description": "Invalid task"}}
+                    "responses": {
+                        "201": {"description": "Task created"},
+                        "401": {"description": "Missing or invalid JWT"},
+                        "422": {"description": "Invalid task"}
+                    }
                 }
             },
             "/tasks/{taskId}": {
                 "get": {
                     "summary": "Get a task",
                     "parameters": [{"name": "taskId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
-                    "responses": {"200": {"description": "Task found"}, "404": {"description": "Task not found"}}
+                    "responses": {
+                        "200": {"description": "Task found"},
+                        "401": {"description": "Missing or invalid JWT"},
+                        "403": {"description": "The task belongs to another user"},
+                        "404": {"description": "Task not found"}
+                    }
                 },
                 "put": {
                     "summary": "Replace a task",
@@ -436,8 +537,29 @@ fn openapi_document() -> Value {
                 }
             }
         },
+        "security": [{"bearerAuth": []}],
         "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "JWT"
+                }
+            },
             "schemas": {
+                "Task": {
+                    "type": "object",
+                    "required": ["id", "ownerId", "title", "description", "completed", "createdAt", "updatedAt"],
+                    "properties": {
+                        "id": {"type": "string", "format": "uuid"},
+                        "ownerId": {"type": "string"},
+                        "title": {"type": "string"},
+                        "description": {"type": "string", "nullable": true},
+                        "completed": {"type": "boolean"},
+                        "createdAt": {"type": "string", "format": "date-time"},
+                        "updatedAt": {"type": "string", "format": "date-time"}
+                    }
+                },
                 "TaskInput": {
                     "type": "object",
                     "required": ["title"],
@@ -452,16 +574,16 @@ fn openapi_document() -> Value {
     })
 }
 
-fn app() -> Router {
+fn app() -> Result<Router, String> {
     let state = AppState {
         inner: Arc::new(RwLock::new(Store {
             next_position: 0,
             ..Store::default()
         })),
+        jwt: JwtConfig::from_env()?,
     };
 
-    Router::new()
-        .route("/health", get(health))
+    let protected = Router::new()
         .route("/tasks", get(list_tasks).post(create_task))
         .route(
             "/tasks/:task_id",
@@ -470,11 +592,19 @@ fn app() -> Router {
                 .patch(patch_task)
                 .delete(delete_task),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_jwt,
+        ))
+        .with_state(state);
+
+    Ok(Router::new()
+        .route("/health", get(health))
+        .merge(protected)
         .merge(
             SwaggerUi::new("/docs")
                 .external_url_unchecked("/openapi.json", openapi_document()),
-        )
-        .with_state(state)
+        ))
 }
 
 #[tokio::main]
@@ -489,7 +619,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Task API listening on http://{address}");
     println!("OpenAPI: GET /openapi.json");
     println!("Swagger UI: GET /docs/");
-    axum::serve(listener, app())
+    axum::serve(listener, app()?)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -509,5 +639,31 @@ mod tests {
     #[test]
     fn rejects_zero_cursor() {
         assert!(decode_cursor(&encode_cursor(0)).is_err());
+    }
+
+    #[test]
+    fn admin_can_access_another_users_task() {
+        let task = Task {
+            id: Uuid::new_v4(),
+            owner_id: "ana".to_owned(),
+            title: "Private task".to_owned(),
+            description: None,
+            completed: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let user = Claims {
+            sub: "ben".to_owned(),
+            iss: common::DEFAULT_ISSUER.to_owned(),
+            aud: common::DEFAULT_AUDIENCE.to_owned(),
+            exp: 1,
+            iat: 0,
+            roles: vec!["user".to_owned()],
+        };
+        let mut admin = user.clone();
+        admin.roles.push("admin".to_owned());
+
+        assert!(!can_access(&task, &user));
+        assert!(can_access(&task, &admin));
     }
 }

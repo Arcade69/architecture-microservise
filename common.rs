@@ -93,6 +93,22 @@ pub fn env_bool(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+pub fn env_port(name: &str, default: u16) -> Result<u16, String> {
+    match std::env::var(name) {
+        Ok(value) => parse_port(name, &value),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{name} must be a numeric port between 0 and 65535"
+        )),
+    }
+}
+
+fn parse_port(name: &str, value: &str) -> Result<u16, String> {
+    value
+        .parse::<u16>()
+        .map_err(|_| format!("{name} must be a numeric port between 0 and 65535"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +137,17 @@ mod tests {
         let mut parts: Vec<&str> = token.split('.').collect();
         parts[2] = "invalid-signature";
         assert!(config.verify(&parts.join(".")).is_err());
+    }
+
+    #[test]
+    fn ports_must_be_valid_unsigned_16_bit_numbers() {
+        assert_eq!(parse_port("PORT", "8080").unwrap(), 8080);
+        assert_eq!(parse_port("AUTH_PORT", "65535").unwrap(), 65535);
+        for value in ["", "8081\r", "http://localhost:8081", "65536", "-1"] {
+            assert_eq!(
+                parse_port("AUTH_PORT", value).unwrap_err(),
+                "AUTH_PORT must be a numeric port between 0 and 65535"
+            );
+        }
     }
 }

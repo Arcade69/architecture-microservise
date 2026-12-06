@@ -15,10 +15,14 @@ JWT secret:
 
 ```bash
 cp .env.example .env
+sed -i 's/\r$//' .env
 set -a
 source .env
 set +a
 ```
+
+For an existing `.env`, do not copy the example again: run the `sed` command
+above to remove Windows line endings without replacing your settings.
 
 Start the task service:
 
@@ -32,6 +36,20 @@ In another terminal, load the same environment and start the auth service:
 cargo run --locked --bin auth
 ```
 
+If startup reports that `PORT` or `AUTH_PORT` is invalid, check the exported
+values in that terminal:
+
+```bash
+printf 'PORT=%q\nAUTH_PORT=%q\n' "$PORT" "$AUTH_PORT"
+```
+
+They must contain only a numeric port (0–65535), not a URL, whitespace, or
+Windows carriage returns. If `source .env` reports `command not found`, run
+`sed -i 's/\r$//' .env` to remove carriage returns. Fix `.env` if necessary,
+then reload it in each terminal with `set -a; source .env; set +a`. The
+defaults are `8080` for `PORT` and `8081` for `AUTH_PORT` when the variables
+are unset.
+
 ## Step 1: validate a manually issued token
 
 The task API rejects missing or invalid tokens with `401 Unauthorized`:
@@ -42,11 +60,11 @@ curl -i http://127.0.0.1:8080/tasks
 
 ## Step 2: development login
 
-`ana` receives `user` and `admin` roles. Other development users receive only
+`ruben` receives `user` and `admin` roles. Other development users receive only
 the `user` role.
 
 ```bash
-TOKEN=$(curl -s 'http://127.0.0.1:8081/dev-login?as=ana' |
+TOKEN=$(curl -s 'http://127.0.0.1:8081/dev-login?as=ruben' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
 
 curl -i http://127.0.0.1:8080/tasks \

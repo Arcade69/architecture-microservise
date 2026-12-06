@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use common::{env_bool, JwtConfig};
+use common::{env_bool, env_port, JwtConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, env, net::SocketAddr, sync::Arc};
@@ -132,7 +132,7 @@ async fn dev_login(
             "The 'as' value must contain 1 to 100 characters.",
         ));
     }
-    let roles = if user == "ana" {
+    let roles = if user == "ruben" {
         vec!["user".to_owned(), "admin".to_owned()]
     } else {
         vec!["user".to_owned()]
@@ -364,13 +364,11 @@ fn app() -> Result<Router, String> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let port = env::var("AUTH_PORT")
-        .unwrap_or_else(|_| "8081".to_owned())
-        .parse::<u16>()?;
+    let port = env_port("AUTH_PORT", 8081)?;
     let address: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Auth service listening on http://{address}");
-    println!("Development login: GET /dev-login?as=ana");
+    println!("Development login: GET /dev-login?as=ruben");
     println!("Google login: GET /login");
     axum::serve(listener, app()?)
         .with_graceful_shutdown(async {

@@ -11,7 +11,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
-use common::{Claims, JwtConfig};
+use common::{env_port, Claims, JwtConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -610,9 +610,7 @@ fn app() -> Result<Router, String> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let host = env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let port = env::var("PORT")
-        .unwrap_or_else(|_| "8080".to_owned())
-        .parse::<u16>()?;
+    let port = env_port("PORT", 8080)?;
     let address: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
 
